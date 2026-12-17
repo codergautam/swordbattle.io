@@ -16,6 +16,9 @@ import * as cosmetics from './cosmetics.json';
 import { perfMark, perfEnabled, perfWsProcess, perfEntityAdd } from './debug/perfStats';
 import { mark, span } from '../bootTiming';
 import { ldMark } from '../loaderDebug';
+import { config } from '../config';
+import exportCaptcha from './components/captchaEncoder';
+import { getRecaptchaToken } from './network/recaptcha';
 const { skins } = cosmetics as any;
 
 const offscreenStaticTypes = new Set<number>([
@@ -96,6 +99,7 @@ class GameState {
   recentDeadPlayers: Record<number, { name: string, time: number }> = {};
   chainDamagedTimestamps: Record<number, number> = {};
   private _chainTimestampPruneAccum: number = 0;
+  private captchaRequestPending = false;
 
   private skinSweepAccum: number = 0;
   private skinIdleSince: Record<string, number> = {};
@@ -194,7 +198,7 @@ class GameState {
       playRequest.roomId = inviteRoomId;
       console.log('[Invite] Added roomId to play request');
     }
-    Socket.emit(playRequest);
+    this.sendRequestWithCaptcha(playRequest, 'play');
   }
 
   restart() {
@@ -208,12 +212,37 @@ class GameState {
       playRequest.roomId = inviteRoomId;
       console.log('[Invite] Added roomId to restart request');
     }
-    Socket.emit(playRequest);
-    afterSent();
+    this.sendRequestWithCaptcha(playRequest, 'play', afterSent);
   }
 
   spectate() {
-    Socket.emit({ spectate: true });
+    this.sendRequestWithCaptcha({ spectate: true }, 'spectate');
+  }
+
+  private sendRequestWithCaptcha(request: any, action: string, afterSent?: () => void) {
+    if (this.captchaRequestPending) return;
+    this.captchaRequestPending = true;
+
+    const send = (data: any) => {
+      this.captchaRequestPending = false;
+      Socket.emit(data);
+      afterSent?.();
+    };
+
+    if (!config.captchaEnabled) {
+      send(request);
+      return;
+    }
+
+    getRecaptchaToken(action).then((token) => {
+      const captcha = exportCaptcha(token);
+      if (!captcha) throw new Error('reCAPTCHA token could not be encoded');
+      send({ ...request, ...captcha });
+    }).catch((error) => {
+      this.captchaRequestPending = false;
+      console.error('[CAPTCHA] Could not verify this request:', error);
+      window.alert('Could not verify reCAPTCHA. Please check your connection and try again.');
+    });
   }
 
   updateToken(token: string) {

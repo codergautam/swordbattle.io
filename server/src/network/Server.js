@@ -12,6 +12,7 @@ class Server {
     this.clients = new Map();
     this.disconnectedClients = new Set();
     this.maxConnectionsPerIP = 50;
+    this.instanceId = process.env.SERVER_INSTANCE_ID || uuidv4();
 
     // Maintenance mode
     this.maintenanceMode = false;
@@ -139,6 +140,7 @@ class Server {
         const client = this.clients.get(socket.id);
         if (!client) return;
         client.isSocketClosed = true;
+        client.releaseGameSession();
         try {
           if (client.player && !client.player.removed) {
             client.player.remove();

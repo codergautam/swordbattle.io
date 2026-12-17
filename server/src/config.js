@@ -1,6 +1,15 @@
 // Load environment variables from a .env file
 require('dotenv').config();
 
+const recaptchaSecretKey = process.env.RECAPTCHA_SECRET_KEY || '';
+const captchaEnabled = process.env.NODE_ENV === 'production'
+  || process.env.CAPTCHA_ENABLED === 'true'
+  || !!recaptchaSecretKey;
+
+if (captchaEnabled && !recaptchaSecretKey) {
+  throw new Error('RECAPTCHA_SECRET_KEY is required when CAPTCHA is enabled');
+}
+
 // Export configuration object for the application
 module.exports = {
   // Define the port to be used, default to 8000 if not specified in the environment
@@ -28,9 +37,10 @@ module.exports = {
   apiEndpoint: process.env.API_ENDPOINT || 'http://localhost:8080',
 
   // Recaptcha Secret key
-  recaptchaSecretKey: process.env.RECAPTCHA_SECRET_KEY || '',
-
-  captchaEnabled: false,
+  recaptchaSecretKey,
+  captchaEnabled,
+  recaptchaMinScore: 0.5,
+  maxActivePlayersPerIP: 5,
 
   // Game configuration settings
   tickRate: 20,

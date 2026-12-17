@@ -21,11 +21,22 @@ class Client {
     this.spectator = new Spectator(this.game, this);
     this.server = null;
     this.player = null;
-    this.captchaVerified = false;
+    this.captchaVerifiedForPlay = false;
+    this.captchaVerifiedForSpectate = false;
+    this.captchaVerificationPending = false;
     this.account = null;
+    this.authPending = false;
     this.isReady = true;
     this.isSocketClosed = false;
     this.fullSync = true;
+    this.gameSessionLeaseId = '';
+    this.gameSessionExpiresAt = 0;
+    this.gameSessionNextHeartbeatAt = 0;
+    this.gameSessionHeartbeatPending = false;
+    this.gameSessionAcquirePending = false;
+    this.gameSessionAcquireCallbacks = [];
+    this.gameSessionGeneration = 0;
+    this.authGeneration = 0;
 
     this.messages = [];
     this.pingTimer = 0;
@@ -86,9 +97,12 @@ class Client {
       return;
     }
 
-    if(message.hasOwnProperty("token") && message.token === '' && this.token !== '' && this.account !== null) {
+    if(message.hasOwnProperty("token") && message.token === '' && this.token !== '') {
+      this.releaseGameSession();
+      this.authGeneration++;
       this.token = '';
       this.account = null;
+      this.authPending = false;
     }
     if (message.isPing) {
       let realPlayersCnt = 0;
@@ -97,7 +111,11 @@ class Client {
       }
       this.send({ isPong: true, tps: this.game.tps, realPlayersCnt });
     } else if (message.token) {
-      // console.log('Client', this.id, 'authenticated with token');
+      if (message.token === this.token && (this.account || this.authPending)) return;
+      if (message.token !== this.token) {
+        this.releaseGameSession();
+        this.authGeneration++;
+      }
       this.token = message.token;
       this.getAccount();
     } else {
@@ -123,6 +141,8 @@ class Client {
 
   update(dt) {
     if (this.isSocketClosed) return;
+
+    this.updateGameSessionLease();
 
     if (this.spectator) {
       this.spectator.update(dt);
@@ -164,13 +184,19 @@ class Client {
 
   getAccount() {
     if (!this.token) {
+      this.authPending = false;
       this.isReady = true;
       return;
     }
 
     this.isReady = false;
+    this.authPending = true;
+    const token = this.token;
+    const generation = ++this.authGeneration;
     console.log('Client', this.id, 'authenticating with token POST /auth/verify');
-    api.post('/auth/verify', { secret: this.token }, (data) => {
+    api.post('/auth/verify', { secret: token }, (data) => {
+      if (generation !== this.authGeneration || token !== this.token || this.isSocketClosed) return;
+      this.authPending = false;
       if (data && data.error) {
         console.warn(`Client ${this.id} authentication failed: ${data.message} (status: ${data.status || 'unknown'})`);
         this.token = '';
@@ -182,12 +208,13 @@ class Client {
       if (data && data.account) {
         const username = data.account.username;
         console.log('Client', this.id, 'authenticated as', username);
-        this.account = new Account();
+        const account = new Account(data.account);
+        this.account = account;
         api.post('/profile/getTop100Rank/' + username, {}, (rankData) => {
+          if (this.account !== account || generation !== this.authGeneration) return;
           if (rankData && rankData.rank && !rankData.error) {
-            data.account.rank = rankData.rank;
+            account.update({ rank: rankData.rank });
           }
-          this.account.update(data.account);
         });
       } else {
         console.log("Failed to authenticate - invalid response", data);
@@ -196,6 +223,122 @@ class Client {
       }
       this.isReady = true;
     });
+  }
+
+  hasGameSessionLease() {
+    return !!this.gameSessionLeaseId && this.gameSessionExpiresAt > Date.now();
+  }
+
+  acquireGameSession(callback = () => {}) {
+    if (!this.account?.id || !this.token) {
+      callback(true);
+      return;
+    }
+    if (this.hasGameSessionLease()) {
+      callback(true);
+      return;
+    }
+
+    this.gameSessionAcquireCallbacks.push(callback);
+    if (this.gameSessionAcquirePending) return;
+    this.gameSessionAcquirePending = true;
+    const generation = ++this.gameSessionGeneration;
+    const accountId = this.account.id;
+    const serverId = this.server?.instanceId;
+    const token = this.token;
+
+    api.post('/auth/game-session/acquire', {
+      secret: token,
+      serverId,
+      ownerId: this.id,
+    }, (data) => {
+      if (generation !== this.gameSessionGeneration || this.isSocketClosed) {
+        if (data?.acquired && data.leaseId) {
+          api.post('/auth/game-session/release', { accountId, leaseId: data.leaseId, serverId });
+        }
+        return;
+      }
+
+      this.gameSessionAcquirePending = false;
+      const callbacks = this.gameSessionAcquireCallbacks;
+      this.gameSessionAcquireCallbacks = [];
+
+      if (data?.acquired && data.leaseId) {
+        this.gameSessionLeaseId = data.leaseId;
+        this.gameSessionExpiresAt = Date.now() + (Number(data.ttlMs) || Client.gameSessionTtlMs);
+        this.gameSessionNextHeartbeatAt = Date.now() + Client.gameSessionHeartbeatMs;
+        this.gameSessionHeartbeatPending = false;
+        callbacks.forEach((done) => done(true));
+        return;
+      }
+
+      callbacks.forEach((done) => done(false));
+      if (data?.status === 409) {
+        try { this.socket.end(4409, 'Account is already active in another game session'); } catch (error) {
+          console.error(`[SESSION] Failed to close duplicate account session for client ${this.id}:`, error);
+        }
+      } else {
+        console.error('[SESSION] Could not acquire gameplay lease:', data?.message || data);
+        try { this.socket.end(1013, 'Session service temporarily unavailable'); } catch (error) {
+          console.error(`[SESSION] Failed to close unavailable session client ${this.id}:`, error);
+        }
+      }
+    });
+  }
+
+  updateGameSessionLease() {
+    if (!this.gameSessionLeaseId || !this.account?.id || this.gameSessionHeartbeatPending) return;
+    const now = Date.now();
+    if (now < this.gameSessionNextHeartbeatAt) return;
+
+    const leaseId = this.gameSessionLeaseId;
+    const accountId = this.account.id;
+    const serverId = this.server?.instanceId;
+    this.gameSessionHeartbeatPending = true;
+    this.gameSessionNextHeartbeatAt = now + Client.gameSessionHeartbeatMs;
+    api.post('/auth/game-session/heartbeat', { accountId, leaseId, serverId }, (data) => {
+      if (leaseId !== this.gameSessionLeaseId) return;
+      this.gameSessionHeartbeatPending = false;
+
+      if (data?.active) {
+        this.gameSessionExpiresAt = Date.now() + (Number(data.ttlMs) || Client.gameSessionTtlMs);
+        return;
+      }
+
+      if (data?.error && Date.now() < this.gameSessionExpiresAt) {
+        this.gameSessionNextHeartbeatAt = Date.now() + Client.gameSessionRetryMs;
+        return;
+      }
+
+      this.gameSessionLeaseId = '';
+      const code = data?.error ? 1013 : 4409;
+      const reason = data?.error
+        ? 'Session service temporarily unavailable'
+        : 'Gameplay session was replaced';
+      try { this.socket.end(code, reason); } catch (error) {
+        console.error(`[SESSION] Failed to close client ${this.id} after lease loss:`, error);
+      }
+    });
+  }
+
+  releaseGameSession() {
+    const leaseId = this.gameSessionLeaseId;
+    const accountId = this.account?.id;
+    const serverId = this.server?.instanceId;
+
+    this.gameSessionGeneration++;
+    this.gameSessionLeaseId = '';
+    this.gameSessionExpiresAt = 0;
+    this.gameSessionNextHeartbeatAt = 0;
+    this.gameSessionHeartbeatPending = false;
+    this.gameSessionAcquirePending = false;
+    const callbacks = this.gameSessionAcquireCallbacks;
+    this.gameSessionAcquireCallbacks = [];
+    callbacks.forEach((done) => done(false));
+
+    if (leaseId && accountId) {
+      api.post('/auth/game-session/release', { accountId, leaseId, serverId });
+    }
   }
 
   getAccountAsync() {
@@ -267,5 +410,8 @@ class Client {
 
 Client.pingIntervalTicks = 200;
 Client.pongTimeoutMs = 45000;
+Client.gameSessionHeartbeatMs = 15000;
+Client.gameSessionRetryMs = 5000;
+Client.gameSessionTtlMs = 45000;
 
 module.exports = Client;

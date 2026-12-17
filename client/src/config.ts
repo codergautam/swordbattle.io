@@ -9,6 +9,8 @@ interface Config {
   apiEndpointBackup: string | undefined;
   viewportSize: number;
   cursorUrl?: string;
+  captchaEnabled: boolean;
+  recaptchaSiteKey: string;
 }
 
 export const config: Config = {
@@ -21,5 +23,7 @@ export const config: Config = {
   apiEndpoint: process.env.REACT_APP_API || 'localhost:8080',
   apiEndpointBackup: process.env.REACT_APP_API_BACKUP,
   viewportSize: 1400,
-  cursorUrl: "cursor: url(/assets/img/cursor.cur) 20 20, crosshair;"
+  cursorUrl: "cursor: url(/assets/img/cursor.cur) 20 20, crosshair;",
+  captchaEnabled: process.env.REACT_APP_CAPTCHA_ENABLED === 'true' || !!process.env.REACT_APP_RECAPTCHA_SITE_KEY,
+  recaptchaSiteKey: process.env.REACT_APP_RECAPTCHA_SITE_KEY || ''
 };

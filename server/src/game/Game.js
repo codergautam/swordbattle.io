@@ -9,6 +9,8 @@ const config = require('../config');
 const filter = null;
 const Types = require('./Types');
 const { getBannedIps } = require('../moderation');
+const { countActivePlayersForIp, isAtActivePlayerLimit } = require('./activePlayerLimit');
+const { verifyRecaptcha } = require('./recaptcha');
 const { filterChatMessage } = helpers;
 
 function hasOwnProperties(obj) {
@@ -176,62 +178,38 @@ class Game {
 
   processClientMessage(client, data) {
     if (data.spectate && !client.spectator.isSpectating) {
-      console.log('[CAPTCHA] Spectate request - recaptchaSecretKey:', !!config.recaptchaSecretKey, 'captchaVerified:', client.captchaVerified, 'hasCaptchaP1:', !!data.captchaP1);
-
-      if(config.captchaEnabled && !client.captchaVerified && !data.captchaP1) {
-        console.log('[CAPTCHA] Spectate rejected - no captcha data provided');
-        try {
-          client.socket.close();
-        } catch(e) {
-          console.log(e)
-        }
-        return;
-      } else if(config.captchaEnabled && !client.captchaVerified && data.captchaP1) {
-        console.log('[CAPTCHA] Verifying spectate captcha...');
-        const captchaAsText = helpers.importCaptcha(data);
-        console.log('[CAPTCHA] Captcha token length:', captchaAsText?.length);
-        const verifyUrl = `https://www.google.com/recaptcha/api/siteverify?secret=${config.recaptchaSecretKey}&response=${captchaAsText}&remoteip=${client.ip}`;
-
-        fetch(verifyUrl, {
-          method: 'post',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-        }).then(res => res.json()).then(json => {
-          console.log('[CAPTCHA] Spectate verification response:', json);
-          if(json.success && json.score >= 0.1) {
-            console.log('[CAPTCHA] Spectate captcha verified successfully');
-            this.addSpectator(client);
-            client.captchaVerified = true;
-          } else {
-            console.log('[CAPTCHA] Spectate captcha verification failed:', json);
-            try {
-              client.socket.close();
-            } catch(e) {
-              console.log(e);
-            }
-          }
-        }).catch(err => {
-          console.log('[CAPTCHA] Spectate captcha verification error:', err);
-          client.socket.close();
+      if (config.captchaEnabled && !client.captchaVerifiedForSpectate) {
+        this.verifyClientCaptcha(client, data, 'spectate', () => {
+          client.captchaVerifiedForSpectate = true;
+          this.addSpectator(client);
         });
-      } else if(!config.captchaEnabled || client.captchaVerified) {
-        console.log('[CAPTCHA] Spectate allowed without captcha check - disabled or already verified');
+      } else {
         this.addSpectator(client);
       }
-
       return;
     }
 
     let { player } = client;
     if (data.play && (!player || player.removed)) {
-      console.log('[CAPTCHA] Play request - recaptchaSecretKey:', !!config.recaptchaSecretKey, 'captchaVerified:', client.captchaVerified, 'hasCaptchaP1:', !!data.captchaP1, 'ip:', client.ip);
-
       if (getBannedIps().includes(client.ip)) {
         // close connection
         console.log('disconnected reason: banned ip', client.ip);
         client.socket.close();
+        return;
+      }
+
+      if (config.captchaEnabled && !client.captchaVerifiedForPlay) {
+        this.verifyClientCaptcha(client, data, 'play', () => {
+          client.captchaVerifiedForPlay = true;
+          this.processClientMessage(client, data);
+        });
+        return;
+      }
+
+      if (client.account?.id && !client.hasGameSessionLease()) {
+        client.acquireGameSession((acquired) => {
+          if (acquired && !client.isSocketClosed) this.processClientMessage(client, data);
+        });
         return;
       }
 
@@ -258,42 +236,6 @@ class Game {
       }
 
       client.lastPlayTime = now;
-      if(config.captchaEnabled && !data.captchaP1) {
-        console.log('[CAPTCHA] Play rejected - no captcha data provided');
-        client.socket.close();
-        return;
-      }
-      if(config.captchaEnabled && data.captchaP1) {
-        console.log('[CAPTCHA] Verifying play captcha...');
-        const captchaAsText = helpers.importCaptcha(data);
-        console.log('[CAPTCHA] Captcha token length:', captchaAsText?.length);
-        const verifyUrl = `https://www.google.com/recaptcha/api/siteverify?secret=${config.recaptchaSecretKey}&response=${captchaAsText}&remoteip=${client.ip}`;
-
-        fetch(verifyUrl, {
-          method: 'post',
-          headers: {
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-        }).then(res => res.json()).then(json => {
-          console.log('[CAPTCHA] Play verification response:', json);
-          if(json.success && json.score >= 0.1) {
-            console.log('[CAPTCHA] Play captcha verified successfully');
-            player = this.addPlayer(client, data);
-          } else {
-            console.log('[CAPTCHA] Play captcha verification failed:', json);
-            try {
-              client.socket.close();
-            } catch(e) {
-              console.log(e);
-            }
-          }
-        }).catch(err => {
-          console.log('[CAPTCHA] Play captcha verification error:', err);
-          client.socket.close();
-        });
-        return;
-      }
       player = this.addPlayer(client, data);
     }
 
@@ -374,6 +316,44 @@ class Game {
       player.addChatMessage(data.chatMessage);
     }
   }
+
+  verifyClientCaptcha(client, data, action, onVerified) {
+    if (client.captchaVerificationPending) return;
+
+    const token = helpers.importCaptcha(data || {});
+    if (!token) {
+      console.warn(`[CAPTCHA] ${action} rejected without a token for client ${client.id} (${client.ip})`);
+      try { client.socket.close(); } catch (error) {
+        console.error(`[CAPTCHA] Failed to close client ${client.id} after a missing token:`, error);
+      }
+      return;
+    }
+
+    client.captchaVerificationPending = true;
+    verifyRecaptcha(token, action, {
+      secretKey: config.recaptchaSecretKey,
+      minScore: config.recaptchaMinScore,
+    }).then((valid) => {
+      client.captchaVerificationPending = false;
+      if (!valid || client.isSocketClosed) {
+        console.warn(`[CAPTCHA] ${action} verification rejected for client ${client.id} (${client.ip})`);
+        if (!client.isSocketClosed) {
+          try { client.socket.close(); } catch (error) {
+            console.error(`[CAPTCHA] Failed to close client ${client.id} after rejected verification:`, error);
+          }
+        }
+        return;
+      }
+      onVerified();
+    }).catch((error) => {
+      client.captchaVerificationPending = false;
+      console.error(`[CAPTCHA] ${action} verification failed for client ${client.id} (${client.ip}):`, error.message);
+      try { client.socket.close(); } catch (closeError) {
+        console.error(`[CAPTCHA] Failed to close client ${client.id} after verification error:`, closeError);
+      }
+    });
+  }
+
   createPayload(client) {
     const { spectator } = client;
     const entity = spectator.isSpectating ? spectator : client.player;
@@ -523,12 +503,27 @@ class Game {
   }
 
   addPlayer(client, data) {
+    if (isAtActivePlayerLimit(this.players, client.ip, config.maxActivePlayersPerIP)) {
+      const activePlayersFromIp = countActivePlayersForIp(this.players, client.ip);
+      console.warn(`[PLAYER_LIMIT] Client ${client.id} (${client.ip}) exceeded the active player limit (${activePlayersFromIp}/${config.maxActivePlayersPerIP})`);
+      client.disconnectReason = {
+        message: 'Too many active players from this network',
+        type: 0
+      };
+      client.releaseGameSession();
+      try { client.socket.end(4429, 'Too many active players from this network'); } catch (error) {
+        console.error(`[PLAYER_LIMIT] Failed to close client ${client.id}:`, error);
+      }
+      return null;
+    }
+
     if (this.players.size >= this.maxPlayers) {
       console.warn(`[LIMIT] Server at max player capacity (${this.players.size}/${this.maxPlayers})`);
       client.disconnectReason = {
         message: 'Server full',
         type: 0
       };
+      client.releaseGameSession();
       return null;
     }
 
@@ -549,7 +544,10 @@ class Game {
         if (!otherClient || otherClient === client) continue;
         if (otherClient.account?.id !== client.account.id) continue;
         console.log(`[JOIN] account ${client.account.id} already has an active session`);
-        try { client.socket.end(4409, 'Account is already in-game'); } catch (e) {}
+        client.releaseGameSession();
+        try { client.socket.end(4409, 'Account is already in-game'); } catch (error) {
+          console.error(`[JOIN] Failed to close duplicate account session for client ${client.id}:`, error);
+        }
         return null;
       }
     }
@@ -631,6 +629,7 @@ class Game {
       spectator.initialize();
       client.fullSync = true;
     }
+    if (!client.player || client.player.removed) client.releaseGameSession();
     return spectator;
   }
 
